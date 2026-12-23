@@ -1,0 +1,14 @@
+build/
+out/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.log
+*.ini
+!config/simgoggles.ini.example
+.vs/
+.vscode/
+CMakeCache.txt
+CMakeFiles/
