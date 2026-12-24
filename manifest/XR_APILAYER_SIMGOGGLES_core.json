@@ -4,8 +4,8 @@
     "name": "XR_APILAYER_SIMGOGGLES_core",
     "library_path": ".\\OpenXR-SimGoggles.dll",
     "api_version": "1.1",
-    "implementation_version": "1",
-    "description": "OpenXR-SimGoggles v1.0.0 - Minimal open-source, anti-cheat-safe OpenXR FOV Goggles crop & Turbo frame pacing layer (zero graphics/memory hooks).",
+    "implementation_version": "2",
+    "description": "OpenXR-SimGoggles v1.1.0 - Minimal open-source, anti-cheat-safe OpenXR FOV Goggles crop, XR_KHR_visibility_mask HAM, World Scale & Async Turbo layer (zero graphics/memory hooks).",
     "functions": {
       "xrNegotiateLoaderApiLayerInterface": "xrNegotiateLoaderApiLayerInterface"
     },

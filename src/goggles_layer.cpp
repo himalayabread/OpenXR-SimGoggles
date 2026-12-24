@@ -1,5 +1,11 @@
-// OpenXR-SimGoggles — Minimal, Open-Source, Anti-Cheat-Safe OpenXR 1.1 API Layer
-// Features: Asymmetric/Tangent FOV Goggles Cropping + PPD-Matched Swapchain Scaling + Turbo Frame Pacing
+// OpenXR-SimGoggles v1.1.0 — Minimal, Open-Source, Anti-Cheat-Safe OpenXR 1.1 API Layer
+// Features:
+//   - Asymmetric/Tangent FOV Goggles Cropping + PPD-Matched Independent H/V Swapchain Scaling
+//   - Pure-OpenXR XR_KHR_visibility_mask Rounded Goggles Hidden Area Mesh (zero graphics hooks!)
+//   - xrGetSystemProperties Headset Auto-Match (Dream Air, Crystal Super, Quest 3, Beyond)
+//   - Zero-Cost World Scale (IPD Scale) in xrLocateViews
+//   - Inline (turbo_mode=1) & Async Worker-Thread (turbo_mode=2) Frame Pacing
+//   - Opt-In Self-Process CPU Boost (HIGH_PRIORITY_CLASS + 0.5ms Timer + MMCSS Games, zero extra DLL imports)
 // Zero D3D/Vulkan/Shader/Memory Hooking — Pure Khronos OpenXR 1.1 API Interception Only.
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -18,19 +24,212 @@
 #include "goggles_security.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace simgoggles {
 
-constexpr const char* kLayerVersion = "1.0.0";
+constexpr const char* kLayerVersion = "1.1.0";
 constexpr const char* kLayerName    = "XR_APILAYER_SIMGOGGLES_core";
 
 namespace {
+
+// Self-process-only reversible OS scheduling boost using strictly dynamic ntdll/avrt lookup
+// (adds ZERO static DLL imports and never touches any other process!)
+class SelfProcessCpuBoost {
+public:
+    void Activate() {
+        if (active_) return;
+        orig_priority_ = GetPriorityClass(GetCurrentProcess());
+        if (orig_priority_ != 0 && orig_priority_ != HIGH_PRIORITY_CLASS && orig_priority_ != REALTIME_PRIORITY_CLASS) {
+            if (SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS)) {
+                priority_changed_ = true;
+            }
+        }
+
+        if (HMODULE hNt = GetModuleHandleW(L"ntdll.dll")) {
+            using PfnNtSetTimerRes = LONG(NTAPI*)(ULONG, BOOLEAN, PULONG);
+            auto pSet = reinterpret_cast<PfnNtSetTimerRes>(GetProcAddress(hNt, "NtSetTimerResolution"));
+            if (pSet) {
+                ULONG current = 0;
+                if (pSet(5000u, TRUE, &current) == 0) {
+                    timer_active_ = true;
+                }
+            }
+        }
+
+        h_avrt_ = LoadLibraryW(L"avrt.dll");
+        if (h_avrt_) {
+            using PfnAvSet = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+            auto pSetMm = reinterpret_cast<PfnAvSet>(GetProcAddress(h_avrt_, "AvSetMmThreadCharacteristicsW"));
+            if (pSetMm) {
+                DWORD taskIdx = 0;
+                mmcss_handle_ = pSetMm(L"Games", &taskIdx);
+                mmcss_thread_id_ = GetCurrentThreadId();
+            }
+        }
+        active_ = true;
+    }
+
+    void Deactivate() {
+        if (!active_) return;
+        if (mmcss_handle_ && h_avrt_ && GetCurrentThreadId() == mmcss_thread_id_) {
+            using PfnAvRev = BOOL(WINAPI*)(HANDLE);
+            if (auto pRev = reinterpret_cast<PfnAvRev>(GetProcAddress(h_avrt_, "AvRevertMmThreadCharacteristics"))) {
+                pRev(mmcss_handle_);
+            }
+            mmcss_handle_ = nullptr;
+        }
+        if (h_avrt_) {
+            FreeLibrary(h_avrt_);
+            h_avrt_ = nullptr;
+        }
+        if (timer_active_) {
+            if (HMODULE hNt = GetModuleHandleW(L"ntdll.dll")) {
+                using PfnNtSetTimerRes = LONG(NTAPI*)(ULONG, BOOLEAN, PULONG);
+                if (auto pSet = reinterpret_cast<PfnNtSetTimerRes>(GetProcAddress(hNt, "NtSetTimerResolution"))) {
+                    ULONG current = 0;
+                    pSet(5000u, FALSE, &current);
+                }
+            }
+            timer_active_ = false;
+        }
+        if (priority_changed_ && orig_priority_ != 0) {
+            SetPriorityClass(GetCurrentProcess(), orig_priority_);
+            priority_changed_ = false;
+        }
+        active_ = false;
+    }
+
+    bool IsActive() const { return active_; }
+
+private:
+    bool    active_ = false;
+    bool    priority_changed_ = false;
+    DWORD   orig_priority_ = 0;
+    bool    timer_active_ = false;
+    HMODULE h_avrt_ = nullptr;
+    HANDLE  mmcss_handle_ = nullptr;
+    DWORD   mmcss_thread_id_ = 0;
+};
+
+// Dedicated async xrWaitFrame pipeline worker for turbo_mode = 2.
+// Runs ONLY next_wait_frame off the render thread; next_begin_frame / next_end_frame stay on the render thread!
+class AsyncWaitWorker {
+public:
+    void Start(XrSession session, PFN_xrWaitFrame waitFn) {
+        Stop();
+        if (!session || !waitFn) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        session_ = session;
+        wait_fn_ = waitFn;
+        stop_requested_ = false;
+        request_pending_ = false;
+        in_flight_ = false;
+        result_ready_ = false;
+        worker_ = std::thread([this]() { ThreadMain(); });
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!worker_.joinable()) return;
+            stop_requested_ = true;
+            request_pending_ = false;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        session_ = XR_NULL_HANDLE;
+        wait_fn_ = nullptr;
+        result_ready_ = false;
+    }
+
+    bool IsRunning() const {
+        return worker_.joinable();
+    }
+
+    void KickWait() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!worker_.joinable() || stop_requested_ || request_pending_ || in_flight_ || result_ready_) return;
+            request_pending_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    bool CollectWait(XrResult& outRes, XrFrameState& outState, LARGE_INTEGER& outQpc) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!worker_.joinable()) return false;
+        if (!request_pending_ && !in_flight_ && !result_ready_) {
+            request_pending_ = true;
+            cv_.notify_one();
+        }
+        cv_.wait(lk, [this]() { return result_ready_ || stop_requested_; });
+        if (!result_ready_) return false;
+        outRes = last_res_;
+        outState = last_state_;
+        outQpc = last_qpc_;
+        result_ready_ = false;
+        return true;
+    }
+
+private:
+    void ThreadMain() {
+        while (true) {
+            XrSession sess = XR_NULL_HANDLE;
+            PFN_xrWaitFrame fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_requested_ || request_pending_; });
+                if (stop_requested_) return;
+                sess = session_;
+                fn = wait_fn_;
+                request_pending_ = false;
+                in_flight_ = true;
+            }
+
+            XrFrameWaitInfo wi{ XR_TYPE_FRAME_WAIT_INFO };
+            XrFrameState st{ XR_TYPE_FRAME_STATE };
+            XrResult r = fn ? fn(sess, &wi, &st) : XR_ERROR_HANDLE_INVALID;
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                last_res_ = r;
+                last_state_ = st;
+                last_qpc_ = qpc;
+                in_flight_ = false;
+                result_ready_ = true;
+            }
+            cv_.notify_all();
+        }
+    }
+
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    std::thread             worker_;
+    XrSession               session_ = XR_NULL_HANDLE;
+    PFN_xrWaitFrame         wait_fn_ = nullptr;
+    bool                    stop_requested_ = false;
+    bool                    request_pending_ = false;
+    bool                    in_flight_ = false;
+    bool                    result_ready_ = false;
+    XrResult                last_res_ = XR_SUCCESS;
+    XrFrameState            last_state_{ XR_TYPE_FRAME_STATE };
+    LARGE_INTEGER           last_qpc_{};
+};
 
 struct LayerState {
     std::mutex mu;
@@ -42,6 +241,7 @@ struct LayerState {
 
     PFN_xrGetInstanceProcAddr             next_gipa = nullptr;
     PFN_xrDestroyInstance                 next_destroy_instance = nullptr;
+    PFN_xrGetSystemProperties             next_get_system_props = nullptr;
     PFN_xrEnumerateViewConfigurationViews next_enum_views = nullptr;
     PFN_xrCreateSession                   next_create_session = nullptr;
     PFN_xrDestroySession                  next_destroy_session = nullptr;
@@ -49,6 +249,7 @@ struct LayerState {
     PFN_xrBeginFrame                      next_begin_frame = nullptr;
     PFN_xrLocateViews                     next_locate_views = nullptr;
     PFN_xrEndFrame                        next_end_frame = nullptr;
+    PFN_xrGetVisibilityMaskKHR            next_get_vis_mask = nullptr;
 
     std::string           process_name;
     std::filesystem::path config_path;
@@ -59,6 +260,11 @@ struct LayerState {
     bool   cached_fov_saved_this_session = false;
     bool   has_cached_fov = false;
     XrFovf cached_left_fov{ -0.9425f, 0.8378f, 0.7854f, -0.8378f };
+    XrFovf last_cropped_fov[2]{
+        { -0.9425f, 0.8378f, 0.7854f, -0.8378f },
+        { -0.8378f, 0.9425f, 0.7854f, -0.8378f }
+    };
+    bool   has_cropped_fov = false;
 
     LARGE_INTEGER    qpc_freq{};
     LARGE_INTEGER    last_rt_qpc{};
@@ -66,8 +272,11 @@ struct LayerState {
     XrTime           last_returned_display_time = 0;
     XrDuration       last_rt_display_period = 11111111; // ~90Hz fallback
     bool             turbo_synced_once = false;
-    std::deque<bool> wait_turbo_queue;
-    std::deque<bool> active_turbo_queue;
+    std::deque<int>  wait_turbo_queue;   // 0=off, 1=inline, 2=async-worker
+    std::deque<int>  active_turbo_queue;
+
+    AsyncWaitWorker     async_wait_worker;
+    SelfProcessCpuBoost cpu_boost_guard;
 
     uint64_t frame_counter = 0;
 };
@@ -98,6 +307,7 @@ void ResetSessionStateLocked() {
     g_state.active_turbo_queue.clear();
     g_state.frame_counter = 0;
     g_state.cached_fov_saved_this_session = false;
+    g_state.has_cropped_fov = false;
 }
 
 void HotReloadIfModifiedLocked() {
@@ -115,7 +325,9 @@ void HotReloadIfModifiedLocked() {
             oss << "Hot-reloaded config: crop=" << (g_state.cfg.crop_enabled ? 1 : 0)
                 << " outer=" << g_state.cfg.fov_outer_pct << "% inner=" << g_state.cfg.fov_inner_pct
                 << "% up=" << g_state.cfg.fov_up_pct << "% down=" << g_state.cfg.fov_down_pct
-                << "% turbo=" << (g_state.cfg.turbo_mode ? 1 : 0);
+                << "% world_scale=" << g_state.cfg.world_scale_pct << "%"
+                << " ham=" << (g_state.cfg.goggles_ham_enabled ? 1 : 0)
+                << " turbo=" << g_state.cfg.turbo_mode;
             AppendSessionLog(oss.str());
         }
     }
@@ -124,6 +336,29 @@ void HotReloadIfModifiedLocked() {
 // ============================================================================
 // Pure OpenXR 1.1 Hooked Functions
 // ============================================================================
+
+XrResult XRAPI_CALL Layer_xrGetSystemProperties(
+    XrInstance instance,
+    XrSystemId systemId,
+    XrSystemProperties* properties) {
+    XrResult res = g_state.next_get_system_props
+        ? g_state.next_get_system_props(instance, systemId, properties)
+        : XR_ERROR_FUNCTION_UNSUPPORTED;
+    if (XR_FAILED(res) || !properties) return res;
+
+    std::lock_guard<std::mutex> lock(g_state.mu);
+    if (!g_state.has_cached_fov && properties->systemName[0] != '\0') {
+        XrFovf matched{};
+        std::string sysLower = ToLowerAscii(std::string(properties->systemName));
+        if (MatchHeadsetNativeLeftFov(sysLower, matched)) {
+            g_state.cached_left_fov = matched;
+            if (g_state.cfg.session_log) {
+                AppendSessionLog(std::string("Auto-matched native HMD FOV from xrGetSystemProperties: ") + properties->systemName);
+            }
+        }
+    }
+    return res;
+}
 
 XrResult XRAPI_CALL Layer_xrEnumerateViewConfigurationViews(
     XrInstance instance,
@@ -169,6 +404,7 @@ XrResult XRAPI_CALL Layer_xrEnumerateViewConfigurationViews(
         oss << "ViewConfig scaled: native=" << nativeW << "x" << nativeH
             << " -> active=" << outW << "x" << outH
             << " (crop_ratio=" << crop.width_ratio << "x" << crop.height_ratio
+            << ", scale_xy=" << g_state.cfg.resolution_scale_x << "x" << g_state.cfg.resolution_scale_y
             << ", est_pixel_savings=" << crop.pixel_savings_pct << "%)";
         AppendSessionLog(oss.str());
     }
@@ -182,36 +418,140 @@ XrResult XRAPI_CALL Layer_xrCreateSession(
     XrResult res = g_state.next_create_session(instance, createInfo, session);
     if (XR_FAILED(res) || !session) return res;
 
-    std::lock_guard<std::mutex> lock(g_state.mu);
-    ResetSessionStateLocked();
-    g_state.session = *session;
-    HotReloadIfModifiedLocked();
-    if (g_state.cfg.session_log) {
-        AppendSessionLog("Session created (pure OpenXR mode, zero graphics hooks)");
+    // Stop any previous worker outside g_state.mu to avoid lock inversion
+    g_state.async_wait_worker.Stop();
+
+    bool startWorker = false;
+    bool enableCpuBoost = false;
+    PFN_xrWaitFrame waitFn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state.mu);
+        ResetSessionStateLocked();
+        g_state.session = *session;
+        HotReloadIfModifiedLocked();
+        startWorker = (!g_state.passthrough && g_state.cfg.enabled && g_state.cfg.turbo_mode == 2);
+        enableCpuBoost = (!g_state.passthrough && g_state.cfg.enabled && g_state.cfg.cpu_boost);
+        waitFn = g_state.next_wait_frame;
+        if (g_state.cfg.session_log) {
+            std::ostringstream oss;
+            oss << "Session created (v" << kLayerVersion
+                << " pure OpenXR, zero graphics hooks | ham=" << (g_state.cfg.goggles_ham_enabled ? 1 : 0)
+                << " turbo=" << g_state.cfg.turbo_mode
+                << " world_scale=" << g_state.cfg.world_scale_pct << "%"
+                << " cpu_boost=" << (enableCpuBoost ? 1 : 0) << ")";
+            AppendSessionLog(oss.str());
+        }
+    }
+
+    if (enableCpuBoost) {
+        g_state.cpu_boost_guard.Activate();
+    }
+    if (startWorker && waitFn) {
+        g_state.async_wait_worker.Start(*session, waitFn);
     }
     return res;
 }
 
 XrResult XRAPI_CALL Layer_xrDestroySession(XrSession session) {
+    bool isActiveSession = false;
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
-        if (session == g_state.session) {
-            if (g_state.cfg.session_log) {
-                std::ostringstream oss;
-                oss << "Session destroyed after " << g_state.frame_counter << " frames";
-                AppendSessionLog(oss.str());
-            }
-            ResetSessionStateLocked();
+        isActiveSession = (session == g_state.session);
+    }
+    if (isActiveSession) {
+        g_state.async_wait_worker.Stop();
+        g_state.cpu_boost_guard.Deactivate();
+        std::lock_guard<std::mutex> lock(g_state.mu);
+        if (g_state.cfg.session_log) {
+            std::ostringstream oss;
+            oss << "Session destroyed after " << g_state.frame_counter << " frames";
+            AppendSessionLog(oss.str());
         }
+        ResetSessionStateLocked();
     }
     return g_state.next_destroy_session(session);
+}
+
+XrResult XRAPI_CALL Layer_xrGetVisibilityMaskKHR(
+    XrSession session,
+    XrViewConfigurationType viewConfigurationType,
+    uint32_t viewIndex,
+    XrVisibilityMaskTypeKHR visibilityMaskType,
+    XrVisibilityMaskKHR* visibilityMask) {
+    if (!visibilityMask || visibilityMask->type != XR_TYPE_VISIBILITY_MASK_KHR) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+
+    bool useCustomHam = false;
+    XrFovf eyeFov{};
+    float cornerRad = 0.28f;
+    uint32_t segs = 8u;
+    {
+        std::lock_guard<std::mutex> lock(g_state.mu);
+        if (!g_state.passthrough &&
+            g_state.cfg.enabled &&
+            g_state.cfg.goggles_ham_enabled &&
+            viewConfigurationType == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO &&
+            viewIndex < 2u) {
+            useCustomHam = true;
+            cornerRad = g_state.cfg.ham_corner_radius;
+            segs = g_state.cfg.ham_segments;
+            if (g_state.has_cropped_fov) {
+                eyeFov = g_state.last_cropped_fov[viewIndex];
+            } else {
+                XrFovf approxNative = g_state.cached_left_fov;
+                if (viewIndex == 1u) {
+                    approxNative = XrFovf{
+                        -g_state.cached_left_fov.angleRight,
+                        -g_state.cached_left_fov.angleLeft,
+                        g_state.cached_left_fov.angleUp,
+                        g_state.cached_left_fov.angleDown
+                    };
+                }
+                eyeFov = ComputeFovCrop(approxNative, viewIndex, g_state.cfg).cropped_fov;
+            }
+        }
+    }
+
+    if (!useCustomHam) {
+        return g_state.next_get_vis_mask
+            ? g_state.next_get_vis_mask(session, viewConfigurationType, viewIndex, visibilityMaskType, visibilityMask)
+            : XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+
+    std::vector<XrVector2f> verts;
+    std::vector<uint32_t> indices;
+    if (!BuildGogglesVisibilityMask(eyeFov, visibilityMaskType, cornerRad, segs, verts, indices)) {
+        return g_state.next_get_vis_mask
+            ? g_state.next_get_vis_mask(session, viewConfigurationType, viewIndex, visibilityMaskType, visibilityMask)
+            : XR_ERROR_VALIDATION_FAILURE;
+    }
+
+    const uint32_t vCount = static_cast<uint32_t>(verts.size());
+    const uint32_t iCount = static_cast<uint32_t>(indices.size());
+    visibilityMask->vertexCountOutput = vCount;
+    visibilityMask->indexCountOutput  = iCount;
+
+    if (visibilityMask->vertexCapacityInput == 0u || visibilityMask->indexCapacityInput == 0u) {
+        return XR_SUCCESS;
+    }
+    if (visibilityMask->vertexCapacityInput < vCount || visibilityMask->indexCapacityInput < iCount) {
+        return XR_ERROR_SIZE_INSUFFICIENT;
+    }
+    if (!visibilityMask->vertices || !visibilityMask->indices) {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+
+    std::memcpy(visibilityMask->vertices, verts.data(), vCount * sizeof(XrVector2f));
+    std::memcpy(visibilityMask->indices, indices.data(), iCount * sizeof(uint32_t));
+    return XR_SUCCESS;
 }
 
 XrResult XRAPI_CALL Layer_xrWaitFrame(
     XrSession session,
     const XrFrameWaitInfo* frameWaitInfo,
     XrFrameState* frameState) {
-    bool useTurbo = false;
+    int turboModeUsed = 0;
     XrTime synthDisplayTime = 0;
     XrDuration synthPeriod = 11111111;
 
@@ -220,14 +560,17 @@ XrResult XRAPI_CALL Layer_xrWaitFrame(
         if ((g_state.frame_counter % 60u) == 0u) {
             HotReloadIfModifiedLocked();
         }
-        useTurbo = (!g_state.passthrough &&
-                    g_state.cfg.enabled &&
-                    g_state.cfg.turbo_mode &&
-                    g_state.turbo_synced_once &&
-                    g_state.last_rt_display_time > 0);
-        g_state.wait_turbo_queue.push_back(useTurbo);
+        const bool canTurbo = (!g_state.passthrough &&
+                               g_state.cfg.enabled &&
+                               g_state.cfg.turbo_mode > 0 &&
+                               g_state.turbo_synced_once &&
+                               g_state.last_rt_display_time > 0);
+        if (canTurbo) {
+            turboModeUsed = (g_state.cfg.turbo_mode == 2 && g_state.async_wait_worker.IsRunning()) ? 2 : 1;
+        }
+        g_state.wait_turbo_queue.push_back(turboModeUsed);
 
-        if (useTurbo) {
+        if (turboModeUsed > 0) {
             LARGE_INTEGER nowQpc{};
             QueryPerformanceCounter(&nowQpc);
             const double elapsedMs = std::clamp(QpcToMs(g_state.last_rt_qpc, nowQpc), 0.0, 50.0);
@@ -241,7 +584,11 @@ XrResult XRAPI_CALL Layer_xrWaitFrame(
         }
     }
 
-    if (useTurbo) {
+    if (turboModeUsed > 0) {
+        if (turboModeUsed == 2) {
+            // Overlap runtime xrWaitFrame with game CPU frame preparation on the dedicated wait worker!
+            g_state.async_wait_worker.KickWait();
+        }
         if (frameState) {
             frameState->predictedDisplayTime   = synthDisplayTime;
             frameState->predictedDisplayPeriod = synthPeriod;
@@ -272,16 +619,16 @@ XrResult XRAPI_CALL Layer_xrWaitFrame(
 XrResult XRAPI_CALL Layer_xrBeginFrame(
     XrSession session,
     const XrFrameBeginInfo* frameBeginInfo) {
-    bool isTurbo = false;
+    int turboModeUsed = 0;
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
         if (!g_state.wait_turbo_queue.empty()) {
-            isTurbo = g_state.wait_turbo_queue.front();
+            turboModeUsed = g_state.wait_turbo_queue.front();
             g_state.wait_turbo_queue.pop_front();
         }
-        g_state.active_turbo_queue.push_back(isTurbo);
+        g_state.active_turbo_queue.push_back(turboModeUsed);
     }
-    if (isTurbo) {
+    if (turboModeUsed > 0) {
         return XR_SUCCESS;
     }
     return g_state.next_begin_frame(session, frameBeginInfo);
@@ -294,8 +641,20 @@ XrResult XRAPI_CALL Layer_xrLocateViews(
     uint32_t viewCapacityInput,
     uint32_t* viewCountOutput,
     XrView* views) {
+    // Sanitize displayTime for strict OpenXR runtimes when Turbo synthesized a displayTime
+    XrViewLocateInfo safeLocateInfo{};
+    const XrViewLocateInfo* locatePtr = viewLocateInfo;
+    if (viewLocateInfo && viewLocateInfo->displayTime <= 0) {
+        std::lock_guard<std::mutex> lock(g_state.mu);
+        if (g_state.last_rt_display_time > 0) {
+            safeLocateInfo = *viewLocateInfo;
+            safeLocateInfo.displayTime = g_state.last_rt_display_time;
+            locatePtr = &safeLocateInfo;
+        }
+    }
+
     XrResult res = g_state.next_locate_views(
-        session, viewLocateInfo, viewState, viewCapacityInput, viewCountOutput, views);
+        session, locatePtr, viewState, viewCapacityInput, viewCountOutput, views);
     if (XR_FAILED(res) || !views || !viewCountOutput || *viewCountOutput < 2u) {
         return res;
     }
@@ -328,38 +687,52 @@ XrResult XRAPI_CALL Layer_xrLocateViews(
         }
     }
 
+    const uint32_t eyes = std::min<uint32_t>(std::min<uint32_t>(*viewCountOutput, viewCapacityInput), 2u);
+
+    // Zero-cost IPD / World Scale override
+    ApplyWorldScale(views, eyes, g_state.cfg.world_scale_pct);
+
     if (!g_state.cfg.crop_enabled) {
+        for (uint32_t i = 0; i < eyes; ++i) g_state.last_cropped_fov[i] = views[i].fov;
+        g_state.has_cropped_fov = (eyes >= 2u);
         return res;
     }
 
-    const uint32_t eyes = std::min<uint32_t>(std::min<uint32_t>(*viewCountOutput, viewCapacityInput), 2u);
     for (uint32_t i = 0; i < eyes; ++i) {
         FovCropResult crop = ComputeFovCrop(views[i].fov, i, g_state.cfg);
         views[i].fov = crop.cropped_fov;
+        g_state.last_cropped_fov[i] = crop.cropped_fov;
     }
+    g_state.has_cropped_fov = (eyes >= 2u);
     return res;
 }
 
 XrResult XRAPI_CALL Layer_xrEndFrame(
     XrSession session,
     const XrFrameEndInfo* frameEndInfo) {
-    bool isTurbo = false;
+    int turboModeUsed = 0;
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
         if (!g_state.active_turbo_queue.empty()) {
-            isTurbo = g_state.active_turbo_queue.front();
+            turboModeUsed = g_state.active_turbo_queue.front();
             g_state.active_turbo_queue.pop_front();
         }
         ++g_state.frame_counter;
     }
 
-    if (isTurbo && frameEndInfo) {
-        XrFrameWaitInfo wi{ XR_TYPE_FRAME_WAIT_INFO };
+    if (turboModeUsed > 0 && frameEndInfo) {
+        XrResult wRes = XR_SUCCESS;
         XrFrameState rtState{ XR_TYPE_FRAME_STATE };
-        XrResult wRes = g_state.next_wait_frame(session, &wi, &rtState);
-
         LARGE_INTEGER tw1{};
-        QueryPerformanceCounter(&tw1);
+
+        if (turboModeUsed == 2 && g_state.async_wait_worker.CollectWait(wRes, rtState, tw1)) {
+            // Already awaited asynchronously during game frame rendering!
+        } else {
+            XrFrameWaitInfo wi{ XR_TYPE_FRAME_WAIT_INFO };
+            wRes = g_state.next_wait_frame(session, &wi, &rtState);
+            QueryPerformanceCounter(&tw1);
+        }
+
         {
             std::lock_guard<std::mutex> lock(g_state.mu);
             if (XR_SUCCEEDED(wRes) && rtState.predictedDisplayTime > 0) {
@@ -397,6 +770,8 @@ XrResult XRAPI_CALL Layer_xrEndFrame(
 }
 
 XrResult XRAPI_CALL Layer_xrDestroyInstance(XrInstance instance) {
+    g_state.async_wait_worker.Stop();
+    g_state.cpu_boost_guard.Deactivate();
     PFN_xrDestroyInstance nextDestroy = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_state.mu);
@@ -422,6 +797,10 @@ XrResult XRAPI_CALL Layer_xrGetInstanceProcAddr(
 
     if (std::strcmp(name, "xrDestroyInstance") == 0) {
         *function = reinterpret_cast<PFN_xrVoidFunction>(Layer_xrDestroyInstance);
+        return XR_SUCCESS;
+    }
+    if (std::strcmp(name, "xrGetSystemProperties") == 0) {
+        *function = reinterpret_cast<PFN_xrVoidFunction>(Layer_xrGetSystemProperties);
         return XR_SUCCESS;
     }
     if (std::strcmp(name, "xrEnumerateViewConfigurationViews") == 0) {
@@ -452,6 +831,19 @@ XrResult XRAPI_CALL Layer_xrGetInstanceProcAddr(
         *function = reinterpret_cast<PFN_xrVoidFunction>(Layer_xrEndFrame);
         return XR_SUCCESS;
     }
+    if (std::strcmp(name, "xrGetVisibilityMaskKHR") == 0) {
+        // Resolve runtime fn lazily if needed; serve our HAM whenever runtime supports XR_KHR_visibility_mask
+        if (!g_state.next_get_vis_mask && g_state.next_gipa) {
+            PFN_xrGetVisibilityMaskKHR rtFn = nullptr;
+            if (XR_SUCCEEDED(g_state.next_gipa(instance, name, reinterpret_cast<PFN_xrVoidFunction*>(&rtFn))) && rtFn) {
+                g_state.next_get_vis_mask = rtFn;
+            }
+        }
+        if (g_state.next_get_vis_mask) {
+            *function = reinterpret_cast<PFN_xrVoidFunction>(Layer_xrGetVisibilityMaskKHR);
+            return XR_SUCCESS;
+        }
+    }
 
     return g_state.next_gipa ? g_state.next_gipa(instance, name, function) : XR_ERROR_FUNCTION_UNSUPPORTED;
 }
@@ -471,11 +863,15 @@ XrResult XRAPI_CALL Layer_xrCreateApiLayerInstance(
     XrResult res = apiLayerInfo->nextInfo->nextCreateApiLayerInstance(info, &nextLayerInfo, instance);
     if (XR_FAILED(res) || !instance) return res;
 
+    g_state.async_wait_worker.Stop();
+    g_state.cpu_boost_guard.Deactivate();
+
     std::lock_guard<std::mutex> lock(g_state.mu);
     QueryPerformanceFrequency(&g_state.qpc_freq);
     ResetSessionStateLocked();
     g_state.instance = *instance;
     g_state.next_gipa = nextGipa;
+    g_state.next_get_vis_mask = nullptr;
     g_state.process_name = GetCurrentProcessExeNameLower();
 
     std::wstring dllPath = GetModulePathFromAddress(reinterpret_cast<void*>(&Layer_xrCreateApiLayerInstance));
@@ -515,6 +911,7 @@ XrResult XRAPI_CALL Layer_xrCreateApiLayerInstance(
 
     if (!g_state.passthrough && nextGipa) {
         nextGipa(*instance, "xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_destroy_instance));
+        nextGipa(*instance, "xrGetSystemProperties", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_get_system_props));
         nextGipa(*instance, "xrEnumerateViewConfigurationViews", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_enum_views));
         nextGipa(*instance, "xrCreateSession", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_create_session));
         nextGipa(*instance, "xrDestroySession", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_destroy_session));
@@ -522,6 +919,7 @@ XrResult XRAPI_CALL Layer_xrCreateApiLayerInstance(
         nextGipa(*instance, "xrBeginFrame", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_begin_frame));
         nextGipa(*instance, "xrLocateViews", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_locate_views));
         nextGipa(*instance, "xrEndFrame", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_end_frame));
+        nextGipa(*instance, "xrGetVisibilityMaskKHR", reinterpret_cast<PFN_xrVoidFunction*>(&g_state.next_get_vis_mask));
     }
 
     g_state.initialized = true;

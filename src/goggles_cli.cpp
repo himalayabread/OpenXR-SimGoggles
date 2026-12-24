@@ -23,7 +23,7 @@ namespace {
 
 void PrintUsage() {
     std::cout
-        << "OpenXR-SimGoggles CLI v1.0.0\n"
+        << "OpenXR-SimGoggles CLI v1.1.0\n"
         << "Usage:\n"
         << "  SimGoggles-CLI.exe status [dll_path]        Show DLL signature, config path, and active iRacing profile\n"
         << "  SimGoggles-CLI.exe preview <outer> <inner> <up> <down> [w] [h]\n"
@@ -63,7 +63,11 @@ bool WriteDefaultConfig(const std::filesystem::path& targetPath) {
             << "fov_down_pct = 82\n"
             << "scale_resolution = 1\n"
             << "resolution_scale = 1.00\n"
-            << "turbo_mode = 1\n"
+            << "world_scale_pct = 100\n"
+            << "goggles_ham_enabled = 1\n"
+            << "ham_corner_radius = 0.28\n"
+            << "turbo_mode = 2\n"
+            << "cpu_boost = 1\n"
             << "require_signed_for_eac = 1\n";
         return true;
     } catch (...) {
@@ -106,7 +110,10 @@ int wmain(int argc, wchar_t* argv[]) {
                    << " up=" << irProf.fov_up_pct << "%"
                    << " down=" << irProf.fov_down_pct << "%"
                    << " scale_res=" << irProf.scale_resolution
-                   << " turbo=" << irProf.turbo_mode << "\n";
+                   << " ham=" << irProf.goggles_ham_enabled
+                   << " world=" << irProf.world_scale_pct << "%"
+                   << " turbo=" << irProf.turbo_mode
+                   << " cpu_boost=" << irProf.cpu_boost << "\n";
         return 0;
     }
 

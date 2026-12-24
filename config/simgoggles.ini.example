@@ -2,9 +2,9 @@
 ; Place this file at: %LOCALAPPDATA%\OpenXR-SimGoggles\simgoggles.ini
 ;
 ; Live hot-reload (updates automatically while driving, no restart needed):
-;   crop_enabled, crop_mode, fov_outer_pct, fov_inner_pct, fov_up_pct, fov_down_pct, turbo_mode
+;   crop_enabled, crop_mode, fov_*_pct, fov_*_deg, world_scale_pct, goggles_ham_enabled, ham_corner_radius, turbo_mode
 ; Requires VR session restart:
-;   enabled, scale_resolution, resolution_scale
+;   enabled, scale_resolution, resolution_scale, resolution_scale_x, resolution_scale_y, cpu_boost
 
 [default]
 ; Opt-in per simulator so all other VR titles stay in 0-overhead passthrough mode.
@@ -17,13 +17,18 @@ fov_up_pct = 78
 fov_down_pct = 82
 scale_resolution = 1
 resolution_scale = 1.00
+world_scale_pct = 100
+goggles_ham_enabled = 1
+ham_corner_radius = 0.28
+ham_segments = 8
 turbo_mode = 0
+cpu_boost = 0
 require_signed_for_eac = 1
 session_log = 1
 
 [iRacingSim64DX11.exe]
-; Helmet-visor FOV crop: trims unused roof/sky (top 78%) and floor/knees (bottom 82%),
-; preserves 100% inner binocular overlap and 1:1 center PPD sharpness.
+; Helmet-visor FOV crop + Rounded Goggles Hidden Area Mesh (XR_KHR_visibility_mask) + Async Turbo:
+; trims unused roof/sky (top 78%) and floor/knees (bottom 82%), preserves 100% inner binocular overlap & 1:1 PPD.
 enabled = 1
 crop_enabled = 1
 crop_mode = percent
@@ -33,6 +38,11 @@ fov_up_pct = 78
 fov_down_pct = 82
 scale_resolution = 1
 resolution_scale = 1.00
-turbo_mode = 1
+world_scale_pct = 100
+goggles_ham_enabled = 1
+ham_corner_radius = 0.28
+ham_segments = 8
+turbo_mode = 2
+cpu_boost = 1
 require_signed_for_eac = 1
 session_log = 1

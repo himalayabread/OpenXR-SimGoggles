@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace simgoggles {
 
@@ -35,11 +37,24 @@ struct GogglesProfile {
     float fov_down_deg  = 38.0f;
 
     // Scale recommended swapchain resolution proportionally to cropped tangent span (preserves 1:1 center PPD)
-    bool  scale_resolution = true;
-    float resolution_scale = 1.0f; // Extra multiplier (0.50..1.50), default 1.00 = exact native center PPD
+    bool  scale_resolution   = true;
+    float resolution_scale   = 1.0f; // Uniform multiplier (0.50..1.50), default 1.00 = exact native center PPD
+    float resolution_scale_x = 1.0f; // Optional independent horizontal multiplier (0.50..1.50)
+    float resolution_scale_y = 1.0f; // Optional independent vertical multiplier (0.50..1.50)
 
-    // Turbo frame pacing: decouple xrWaitFrame stall from CPU simulation/submission
-    bool  turbo_mode = false;
+    // Zero-cost IPD / World Scale override in xrLocateViews (70..130%, 100 = native 1:1 no-op)
+    float world_scale_pct    = 100.0f;
+
+    // Pure-OpenXR XR_KHR_visibility_mask rounded goggles Hidden Area Mesh (zero graphics hooks!)
+    bool     goggles_ham_enabled = true;
+    float    ham_corner_radius   = 0.28f; // Corner radius fraction of half-extent (0.05..0.45)
+    uint32_t ham_segments        = 8u;    // Arc subdivisions per rounded corner (4..24)
+
+    // Turbo frame pacing: 0=off, 1=inline deferred xrWaitFrame, 2=async worker-thread xrWaitFrame
+    int   turbo_mode = 0;
+
+    // Opt-in self-process OS scheduling boost (HIGH_PRIORITY_CLASS + 0.5ms timer + MMCSS Games; restored on exit)
+    bool  cpu_boost = false;
 
     // Safety guard: refuse to hook EAC-protected sims unless DLL has a valid Authenticode signature
     bool  require_signed_for_eac = true;
@@ -159,9 +174,10 @@ inline void ComputePpdMatchedSwapchainDims(
     uint32_t maxH,
     uint32_t& outW,
     uint32_t& outH) {
-    const float extraScale = std::clamp(cfg.resolution_scale, 0.50f, 1.50f);
-    const float scaleW = (cfg.scale_resolution ? crop.width_ratio  : 1.0f) * extraScale;
-    const float scaleH = (cfg.scale_resolution ? crop.height_ratio : 1.0f) * extraScale;
+    const float extraX = std::clamp(cfg.resolution_scale_x, 0.50f, 1.50f);
+    const float extraY = std::clamp(cfg.resolution_scale_y, 0.50f, 1.50f);
+    const float scaleW = (cfg.scale_resolution ? crop.width_ratio  : 1.0f) * extraX;
+    const float scaleH = (cfg.scale_resolution ? crop.height_ratio : 1.0f) * extraY;
 
     auto align16 = [](double v) -> uint32_t {
         uint32_t rounded = static_cast<uint32_t>(std::llround(v / 16.0)) * 16u;
@@ -176,6 +192,157 @@ inline void ComputePpdMatchedSwapchainDims(
 
     outW = std::clamp(w, 256u, capW);
     outH = std::clamp(h, 256u, capH);
+}
+
+// Known HMD native left-eye OpenXR FOV profiles for exact 1:1 PPD scaling on very first launch
+inline bool MatchHeadsetNativeLeftFov(const std::string& systemNameLower, XrFovf& outLeftFov) {
+    if (systemNameLower.find("dream air") != std::string::npos) {
+        outLeftFov = XrFovf{ -0.9613f, 0.7948f, 0.7775f, -0.7775f };
+        return true;
+    }
+    if (systemNameLower.find("crystal super") != std::string::npos) {
+        outLeftFov = XrFovf{ -1.0821f, 0.8727f, 0.8727f, -0.8727f };
+        return true;
+    }
+    if (systemNameLower.find("quest 3") != std::string::npos) {
+        outLeftFov = XrFovf{ -0.9425f, 0.7854f, 0.8378f, -0.8727f };
+        return true;
+    }
+    if (systemNameLower.find("beyond") != std::string::npos) {
+        outLeftFov = XrFovf{ -0.8901f, 0.7854f, 0.8029f, -0.8029f };
+        return true;
+    }
+    return false;
+}
+
+// Zero-cost IPD / World Scale transform in xrLocateViews (100% = native no-op; >100% makes cockpit feel larger)
+inline void ApplyWorldScale(XrView* views, uint32_t count, float worldScalePct) {
+    if (!views || count < 2u || std::fabs(worldScalePct - 100.0f) < 0.05f) return;
+    const float clamped = std::clamp(worldScalePct, 70.0f, 130.0f);
+    const float ipdFactor = 100.0f / clamped;
+
+    const XrVector3f& p0 = views[0].pose.position;
+    const XrVector3f& p1 = views[1].pose.position;
+    const float mx = 0.5f * (p0.x + p1.x);
+    const float my = 0.5f * (p0.y + p1.y);
+    const float mz = 0.5f * (p0.z + p1.z);
+
+    views[0].pose.position.x = mx + (p0.x - mx) * ipdFactor;
+    views[0].pose.position.y = my + (p0.y - my) * ipdFactor;
+    views[0].pose.position.z = mz + (p0.z - mz) * ipdFactor;
+
+    views[1].pose.position.x = mx + (p1.x - mx) * ipdFactor;
+    views[1].pose.position.y = my + (p1.y - my) * ipdFactor;
+    views[1].pose.position.z = mz + (p1.z - mz) * ipdFactor;
+}
+
+// Pure-OpenXR XR_KHR_visibility_mask rounded goggles mesh in exact tangent plane (z = -1)
+// All triangles use strict counter-clockwise (CCW) winding with positive signed area.
+inline bool BuildGogglesVisibilityMask(
+    const XrFovf& croppedFov,
+    XrVisibilityMaskTypeKHR maskType,
+    float cornerRadiusFrac,
+    uint32_t segmentsPerCorner,
+    std::vector<XrVector2f>& outVertices,
+    std::vector<uint32_t>& outIndices) {
+    outVertices.clear();
+    outIndices.clear();
+
+    if (croppedFov.angleRight <= croppedFov.angleLeft + 0.05f ||
+        croppedFov.angleUp    <= croppedFov.angleDown + 0.05f) {
+        return false;
+    }
+
+    const float xMin = std::tan(croppedFov.angleLeft);
+    const float xMax = std::tan(croppedFov.angleRight);
+    const float yMin = std::tan(croppedFov.angleDown);
+    const float yMax = std::tan(croppedFov.angleUp);
+
+    const float frac = std::clamp(cornerRadiusFrac, 0.05f, 0.45f);
+    const uint32_t segs = std::clamp(segmentsPerCorner, 4u, 24u);
+    const float rx = (xMax - xMin) * 0.5f * frac;
+    const float ry = (yMax - yMin) * 0.5f * frac;
+
+    struct CornerSpec {
+        float outerX, outerY;
+        float centerX, centerY;
+        float startAngle, endAngle;
+    };
+    const CornerSpec corners[4] = {
+        { xMax, yMax, xMax - rx, yMax - ry, 0.0f,           0.5f * kPi }, // Top-Right
+        { xMin, yMax, xMin + rx, yMax - ry, 0.5f * kPi,     kPi        }, // Top-Left
+        { xMin, yMin, xMin + rx, yMin + ry, kPi,            1.5f * kPi }, // Bottom-Left
+        { xMax, yMin, xMax - rx, yMin + ry, 1.5f * kPi,     2.0f * kPi }  // Bottom-Right
+    };
+
+    if (maskType == XR_VISIBILITY_MASK_TYPE_HIDDEN_TRIANGLE_MESH_KHR) {
+        outVertices.reserve(4u * (segs + 2u));
+        outIndices.reserve(4u * segs * 3u);
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t base = static_cast<uint32_t>(outVertices.size());
+            outVertices.push_back(XrVector2f{ corners[c].outerX, corners[c].outerY });
+            for (uint32_t s = 0; s <= segs; ++s) {
+                const float t = static_cast<float>(s) / static_cast<float>(segs);
+                const float a = corners[c].startAngle + t * (corners[c].endAngle - corners[c].startAngle);
+                outVertices.push_back(XrVector2f{
+                    corners[c].centerX + rx * std::cos(a),
+                    corners[c].centerY + ry * std::sin(a)
+                });
+            }
+            for (uint32_t s = 0; s < segs; ++s) {
+                // CCW winding: (outerCorner, arc[s+1], arc[s]) has strictly positive 2D cross product!
+                outIndices.push_back(base);
+                outIndices.push_back(base + 2u + s);
+                outIndices.push_back(base + 1u + s);
+            }
+        }
+        return true;
+    }
+
+    // Build CCW rounded-rectangle perimeter for VISIBLE_TRIANGLE_MESH_KHR and LINE_LOOP_KHR
+    std::vector<XrVector2f> perim;
+    perim.reserve(4u * (segs + 1u));
+    for (int c = 0; c < 4; ++c) {
+        for (uint32_t s = 0; s <= segs; ++s) {
+            const float t = static_cast<float>(s) / static_cast<float>(segs);
+            const float a = corners[c].startAngle + t * (corners[c].endAngle - corners[c].startAngle);
+            perim.push_back(XrVector2f{
+                corners[c].centerX + rx * std::cos(a),
+                corners[c].centerY + ry * std::sin(a)
+            });
+        }
+    }
+
+    if (maskType == XR_VISIBILITY_MASK_TYPE_VISIBLE_TRIANGLE_MESH_KHR) {
+        const uint32_t m = static_cast<uint32_t>(perim.size());
+        outVertices.reserve(m + 1u);
+        outVertices.push_back(XrVector2f{ 0.5f * (xMin + xMax), 0.5f * (yMin + yMax) });
+        outVertices.insert(outVertices.end(), perim.begin(), perim.end());
+        outIndices.reserve(m * 3u);
+        for (uint32_t i = 0; i < m; ++i) {
+            outIndices.push_back(0u);
+            outIndices.push_back(1u + i);
+            outIndices.push_back(1u + ((i + 1u) % m));
+        }
+        return true;
+    }
+
+    if (maskType == XR_VISIBILITY_MASK_TYPE_LINE_LOOP_KHR) {
+        const uint32_t m = static_cast<uint32_t>(perim.size());
+        outVertices = std::move(perim);
+        outIndices.reserve(m);
+        for (uint32_t i = 0; i < m; ++i) {
+            outIndices.push_back(i);
+        }
+        return true;
+    }
+
+    return false;
+}
+
+inline float EstimateHamCornerSavingsPct(float cornerRadiusFrac) {
+    const float f = std::clamp(cornerRadiusFrac, 0.05f, 0.45f);
+    return (1.0f - 0.25f * kPi) * f * f * 100.0f;
 }
 
 } // namespace simgoggles

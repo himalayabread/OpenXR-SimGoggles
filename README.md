@@ -3,9 +3,10 @@
 A minimal, auditable, open-source **OpenXR 1.1 API Layer** for VR sim racing providing:
 
 1. **Asymmetric Helmet-Visor FOV Cropping ("SimGoggles")** — Trims unused top (roof/sky), bottom (floor/knees), and optional outer peripheral FOV in exact tangent space while preserving **100% inner binocular overlap** and **1:1 native center pixel density (PPD)**.
-2. **PPD-Matched Swapchain Scaling** — Automatically scales `recommendedImageRectWidth/Height` proportionally to the cropped tangent span so GPUs save 20%–35% shaded pixels at identical center clarity, while narrowing frustum culling for CPU headroom.
-3. **Optional Turbo Frame Pacing** — Decouples `xrWaitFrame` compositor stalls from CPU simulation/submission while strictly preserving 1:1 `xrWaitFrame → xrBeginFrame → xrEndFrame` runtime call ordering.
-4. **Zero-Hook Anti-Cheat-Friendly Architecture** — Pure Khronos OpenXR 1.1 API interception only. **No D3D11/D3D12/Vulkan linking, no shader injection, no overlays, no memory patching, no background threads, no network access.**
+2. **Pure-OpenXR Rounded Goggles Hidden Area Mesh (`XR_KHR_visibility_mask`)** — Supplies a rounded goggles corner-occlusion mesh in exact cropped tangent space so GPUs skip corner pixel shading with zero graphics API hooks.
+3. **PPD-Matched Swapchain Scaling + Headset Auto-Match** — Scales `recommendedImageRectWidth/Height` (with optional independent `scale_x`/`scale_y`) and auto-matches known headsets (`Pimax Dream Air`, `Crystal Super`, `Quest 3`, `Bigscreen Beyond`) via `xrGetSystemProperties` on launch #1.
+4. **Zero-Cost World Scale & Turbo Frame Pacing** — Supports IPD-based `world_scale_pct` in `xrLocateViews`, inline (`turbo_mode=1`) or async worker-thread (`turbo_mode=2`) `xrWaitFrame` decoupling, and opt-in reversible self-process CPU scheduling boost (`cpu_boost=1`).
+5. **Zero-Hook Anti-Cheat-Friendly Architecture** — Pure Khronos OpenXR 1.1 API interception only. **No D3D11/D3D12/Vulkan/DXGI linking, no shader injection, no overlays, no memory patching, no network access.**
 
 > **中文简介**：面向 VR 模拟赛车的极简开源 OpenXR 1.1 API Layer，仅提供**非对称头盔护目镜 FOV 裁边（保持 1:1 中心像素密度与 100% 双眼内侧重叠）**与可选的 **Turbo 帧调度优化**。源码完全公开、零显卡 API 拦截、零内存读写、零着色器注入，支持按进程白名单启用（未启用游戏零开销直通）。
 
@@ -21,7 +22,7 @@ Modern VR sim racers often run titles protected by kernel anti-cheat systems (su
 | :--- | :--- |
 | Graphics API links (`d3d11`, `d3d12`, `dxgi`, `vulkan`) | **None** |
 | Shaders / Overlays / Memory Hooks | **None** |
-| Intercepted OpenXR Calls | `xrEnumerateViewConfigurationViews`, `xrCreateSession`, `xrDestroySession`, `xrWaitFrame`, `xrBeginFrame`, `xrLocateViews`, `xrEndFrame`, `xrDestroyInstance` |
+| Intercepted OpenXR Calls | `xrGetSystemProperties`, `xrEnumerateViewConfigurationViews`, `xrCreateSession`, `xrDestroySession`, `xrGetVisibilityMaskKHR`, `xrWaitFrame`, `xrBeginFrame`, `xrLocateViews`, `xrEndFrame`, `xrDestroyInstance` |
 | Unconfigured Applications | Immediate **zero-hook passthrough** in `xrGetInstanceProcAddr` |
 | Anti-Cheat Self-Guard | Automatically falls back to passthrough on EAC-protected sims if the DLL is not signed with a trusted Authenticode certificate |
 

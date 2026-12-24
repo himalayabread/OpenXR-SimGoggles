@@ -70,6 +70,14 @@ inline std::filesystem::path ResolveConfigPath(const std::wstring& dllPath) {
     return userIni;
 }
 
+inline int ParseTurboModeValue(const std::string& raw, int fallback) {
+    std::string v = ToLowerAscii(TrimAscii(raw));
+    if (v == "0" || v == "false" || v == "no" || v == "off") return 0;
+    if (v == "1" || v == "true" || v == "yes" || v == "on" || v == "inline") return 1;
+    if (v == "2" || v == "async" || v == "worker") return 2;
+    return fallback;
+}
+
 inline void ApplyKeyValue(GogglesProfile& p, const std::string& keyLower, const std::string& val) {
     if (keyLower == "enabled")                p.enabled = ParseBoolValue(val, p.enabled);
     else if (keyLower == "crop_enabled")      p.crop_enabled = ParseBoolValue(val, p.crop_enabled);
@@ -87,8 +95,26 @@ inline void ApplyKeyValue(GogglesProfile& p, const std::string& keyLower, const 
     else if (keyLower == "fov_up_deg")        p.fov_up_deg    = std::clamp(ParseFloatValue(val, p.fov_up_deg),    15.0f, 70.0f);
     else if (keyLower == "fov_down_deg")      p.fov_down_deg  = std::clamp(ParseFloatValue(val, p.fov_down_deg),  15.0f, 70.0f);
     else if (keyLower == "scale_resolution")  p.scale_resolution = ParseBoolValue(val, p.scale_resolution);
-    else if (keyLower == "resolution_scale")  p.resolution_scale = std::clamp(ParseFloatValue(val, p.resolution_scale), 0.50f, 1.50f);
-    else if (keyLower == "turbo_mode")        p.turbo_mode = ParseBoolValue(val, p.turbo_mode);
+    else if (keyLower == "resolution_scale") {
+        const float s = std::clamp(ParseFloatValue(val, p.resolution_scale), 0.50f, 1.50f);
+        p.resolution_scale = s;
+        p.resolution_scale_x = s;
+        p.resolution_scale_y = s;
+    }
+    else if (keyLower == "resolution_scale_x" || keyLower == "scale_x")
+        p.resolution_scale_x = std::clamp(ParseFloatValue(val, p.resolution_scale_x), 0.50f, 1.50f);
+    else if (keyLower == "resolution_scale_y" || keyLower == "scale_y")
+        p.resolution_scale_y = std::clamp(ParseFloatValue(val, p.resolution_scale_y), 0.50f, 1.50f);
+    else if (keyLower == "world_scale_pct" || keyLower == "world_scale")
+        p.world_scale_pct = std::clamp(ParseFloatValue(val, p.world_scale_pct), 70.0f, 130.0f);
+    else if (keyLower == "goggles_ham_enabled" || keyLower == "ham_enabled")
+        p.goggles_ham_enabled = ParseBoolValue(val, p.goggles_ham_enabled);
+    else if (keyLower == "ham_corner_radius")
+        p.ham_corner_radius = std::clamp(ParseFloatValue(val, p.ham_corner_radius), 0.05f, 0.45f);
+    else if (keyLower == "ham_segments")
+        p.ham_segments = std::clamp(static_cast<uint32_t>(std::lround(ParseFloatValue(val, static_cast<float>(p.ham_segments)))), 4u, 24u);
+    else if (keyLower == "turbo_mode")        p.turbo_mode = ParseTurboModeValue(val, p.turbo_mode);
+    else if (keyLower == "cpu_boost")         p.cpu_boost = ParseBoolValue(val, p.cpu_boost);
     else if (keyLower == "require_signed_for_eac") p.require_signed_for_eac = ParseBoolValue(val, p.require_signed_for_eac);
     else if (keyLower == "session_log")       p.session_log = ParseBoolValue(val, p.session_log);
 }
